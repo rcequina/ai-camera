@@ -185,8 +185,8 @@
             function trim(c) {
                 const w = c.width,
                     h = c.height;
-                const { buffer } = c.getContext('2d').getImageData(0, 0, w, h);
-                const u32 = new Uint32Array(buffer);
+                const { data } = c.getContext('2d').getImageData(0, 0, w, h);
+                const u32 = new Uint32Array(data.buffer);
                 let x1 = w,
                     y1 = h,
                     x2 = -1,
