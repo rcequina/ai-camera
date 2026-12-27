@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Jorts Photo Studio</title>
+        <style>
+            body {
+                margin: 0;
+                padding: 16px;
+                max-width: 520px;
+                margin-inline: auto;
+                font-family: system-ui, sans-serif;
+                background: #1c1917;
+                color: #fafaf9;
+            }
+            h1 {
+                font-size: 22px;
+                margin: 0 0 12px;
+            }
+            label.btn,
+            button {
+                display: block;
+                box-sizing: border-box;
+                width: 100%;
+                padding: 14px;
+                margin: 8px 0;
+                border: 0;
+                border-radius: 10px;
+                background: #44403c;
+                color: #fff;
+                font-size: 16px;
+                text-align: center;
+                cursor: pointer;
+            }
+            label.main,
+            button.main {
+                background: #d97706;
+                font-weight: 700;
+            }
+            button:disabled {
+                opacity: 0.4;
+            }
+            input[type='file'] {
+                display: none;
+            }
+            .row {
+                display: flex;
+                gap: 8px;
+            }
+            .row input {
+                flex: 1;
+                min-width: 0;
+                padding: 12px;
+                font-size: 16px;
+                border-radius: 10px;
+                border: 1px solid #57534e;
+                background: #292524;
+                color: #fff;
+            }
+            canvas {
+                width: 100%;
+                border-radius: 10px;
+                margin-top: 8px;
+            }
+            .opt {
+                display: block;
+                margin: 10px 0;
+                font-size: 14px;
+            }
+            .opt input {
+                width: 100%;
+            }
+            #status {
+                min-height: 20px;
+                color: #fbbf24;
+                font-size: 14px;
+            }
+        </style>
+    </head>
+    <body>
+        <h1>Jorts Photo Studio</h1>
+
+        <label class="btn main"
+            >📷 Take picture<input id="camera" type="file" accept="image/*" capture="environment"
+        /></label>
+        <label class="btn">🖼️ Choose from gallery<input id="gallery" type="file" accept="image/*" /></label>
+        <label class="btn">🧸 Set my fur background (once)<input id="bgFile" type="file" accept="image/*" /></label>
+
+        <div class="row">
+            <input id="size" placeholder="Size (e.g. 30)" />
+            <input id="price" placeholder="Price (e.g. 150)" inputmode="decimal" />
+        </div>
+        <label class="opt">Shorts size in photo<input id="scale" type="range" min="60" max="100" value="88" /></label>
+
+        <div id="status">Set your fur background, then take a picture.</div>
+        <canvas id="out" width="1536" height="2048"></canvas>
+        <button id="save" class="main" disabled>Save / Share to Facebook</button>
+
+        <script type="module">
+            const $ = (id) => document.getElementById(id);
+            const canvas = $('out'),
+                ctx = canvas.getContext('2d');
+            const W = canvas.width,
+                H = canvas.height;
+            let background = makeFur(),
+                cutout = null,
+                engine = null,
+                busy = false,
+                ready = null;
+
+            const say = (text) => ($('status').textContent = text);
+
+            // ---------- storage for the fur background ----------
+            function db(mode, run) {
+                return new Promise((resolve, reject) => {
+                    const open = indexedDB.open('jorts-studio', 1);
+                    open.onupgradeneeded = () => open.result.createObjectStore('files');
+                    open.onerror = () => reject(open.error);
+                    open.onsuccess = () => {
+                        const tx = open.result.transaction('files', mode);
+                        const req = run(tx.objectStore('files'));
+                        tx.oncomplete = () => resolve(req.result);
+                        tx.onerror = () => reject(tx.error);
+                    };
+                });
+            }
+
+            // ---------- default fur, used until you set your own ----------
+            function makeFur() {
+                const c = document.createElement('canvas');
+                c.width = 1536;
+                c.height = 2048;
+                const g = c.getContext('2d');
+                g.fillStyle = '#c9a88a';
+                g.fillRect(0, 0, c.width, c.height);
+                for (let i = 0; i < 260; i++) {
+                    const x = Math.random() * c.width,
+                        y = Math.random() * c.height,
+                        r = 60 + Math.random() * 180;
+                    const s = g.createRadialGradient(x, y, 0, x, y, r);
+                    s.addColorStop(0, Math.random() < 0.5 ? 'rgba(120,85,60,.18)' : 'rgba(255,235,215,.22)');
+                    s.addColorStop(1, 'rgba(0,0,0,0)');
+                    g.fillStyle = s;
+                    g.fillRect(x - r, y - r, r * 2, r * 2);
+                }
+                g.lineWidth = 1.6;
+                for (let i = 0; i < 60000; i++) {
+                    const x = Math.random() * c.width,
+                        y = Math.random() * c.height;
+                    const a = Math.sin(x / 170) + Math.cos(y / 210) + Math.random() * 0.8;
+                    g.strokeStyle = Math.random() < 0.5 ? 'rgba(255,238,220,.35)' : 'rgba(125,92,68,.25)';
+                    g.beginPath();
+                    g.moveTo(x, y);
+                    g.quadraticCurveTo(
+                        x + Math.cos(a) * 12,
+                        y + Math.sin(a) * 12 - 4,
+                        x + Math.cos(a) * 26,
+                        y + Math.sin(a) * 26
+                    );
+                    g.stroke();
+                }
+                return c;
+            }
+
+            // ---------- image helpers ----------
+            async function loadImage(blob, max = 2048) {
+                const url = URL.createObjectURL(blob);
+                try {
+                    const img = new Image();
+                    img.src = url;
+                    await img.decode();
+                    const k = Math.min(1, max / Math.max(img.width, img.height));
+                    const c = document.createElement('canvas');
+                    c.width = Math.round(img.width * k);
+                    c.height = Math.round(img.height * k);
+                    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+                    return c;
+                } finally {
+                    URL.revokeObjectURL(url);
+                }
+            }
+
+            const toBlob = (c, type, q) => new Promise((r) => c.toBlob(r, type, q));
+
+            // remove the empty area around the shorts
+            function trim(c) {
+                const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+                let x1 = c.width,
+                    y1 = c.height,
+                    x2 = -1,
+                    y2 = -1;
+                for (let y = 0; y < c.height; y++)
+                    for (let x = 0; x < c.width; x++)
+                        if (data[(y * c.width + x) * 4 + 3] > 40) {
+                            if (x < x1) x1 = x;
+                            if (x > x2) x2 = x;
+                            if (y < y1) y1 = y;
+                            if (y > y2) y2 = y;
+                        }
+                if (x2 < 0) return null;
+                const t = document.createElement('canvas');
+                t.width = x2 - x1 + 1;
+                t.height = y2 - y1 + 1;
+                t.getContext('2d').drawImage(c, -x1, -y1);
+                return t;
+            }
+
+            // ---------- drawing ----------
+            function render() {
+                ctx.imageSmoothingQuality = 'high';
+                const k = Math.max(W / background.width, H / background.height);
+                ctx.drawImage(
+                    background,
+                    (W - background.width * k) / 2,
+                    (H - background.height * k) / 2,
+                    background.width * k,
+                    background.height * k
+                );
+
+                if (cutout) {
+                    const pct = $('scale').value / 100;
+                    const s = Math.min((W * pct) / cutout.width, ((H - 300) * pct) / cutout.height);
+                    const w = cutout.width * s,
+                        h = cutout.height * s;
+                    ctx.save();
+                    ctx.shadowColor = 'rgba(40,20,10,.45)';
+                    ctx.shadowBlur = 35;
+                    ctx.shadowOffsetX = 8;
+                    ctx.shadowOffsetY = 18;
+                    ctx.drawImage(cutout, (W - w) / 2, 250 + (H - 300 - h) / 2, w, h);
+                    ctx.restore();
+                }
+
+                const lines = [];
+                const size = $('size').value.trim(),
+                    price = $('price').value.trim();
+                if (size) lines.push('Size: ' + size);
+                if (price) lines.push('₱' + price.replace(/^₱/, ''));
+                if (!lines.length) return;
+
+                ctx.font = 'bold 76px system-ui, sans-serif';
+                const boxW = Math.min(W - 80, Math.max(...lines.map((t) => ctx.measureText(t).width)) + 70);
+                ctx.fillStyle = 'rgba(0,0,0,.72)';
+                ctx.fillRect(40, 40, boxW, lines.length * 96 + 36);
+                ctx.fillStyle = '#fff';
+                ctx.textBaseline = 'middle';
+                lines.forEach((t, i) => ctx.fillText(t, 75, 106 + i * 96, boxW - 70));
+            }
+
+            // ---------- actions ----------
+            async function process(file) {
+                if (!file || busy) return;
+                busy = true;
+                ready = null;
+                $('save').disabled = true;
+                try {
+                    say('Loading photo…');
+                    const photo = await loadImage(file);
+                    const input = await toBlob(photo, 'image/jpeg', 0.95);
+                    say('Preparing AI (the first time downloads a large file, use good internet)…');
+                    engine ??=
+                        await import('https://esm.sh/@imgly/background-removal@1.7.0?deps=onnxruntime-web@1.21.0');
+                    const result = await engine.removeBackground(input, {
+                        model: 'isnet_fp16',
+                        output: { format: 'image/png' },
+                        progress: (key, done, total) =>
+                            say(
+                                key.startsWith('fetch')
+                                    ? `Downloading AI… ${Math.round((done / total) * 100)}%`
+                                    : 'Changing background…'
+                            )
+                    });
+                    const found = trim(await loadImage(result));
+                    if (!found) throw new Error('No item found. Use a plain surface with a different color.');
+                    cutout = found;
+                    render();
+                    await prepare();
+                    say('Done! Check the edges before posting.');
+                } catch (e) {
+                    console.error(e);
+                    say('Failed: ' + e.message);
+                } finally {
+                    busy = false;
+                }
+            }
+
+            // make the file ahead of time, so iPhone allows sharing right on tap
+            let version = 0;
+            async function prepare() {
+                const mine = ++version;
+                ready = null;
+                $('save').disabled = true;
+                if (!cutout) return;
+                const blob = await toBlob(canvas, 'image/jpeg', 0.95);
+                if (mine !== version) return;
+                ready = new File([blob], `jorts-${Date.now()}.jpg`, { type: 'image/jpeg' });
+                $('save').disabled = false;
+            }
+
+            $('save').onclick = async () => {
+                if (!ready) return;
+                if (navigator.canShare?.({ files: [ready] })) {
+                    try {
+                        await navigator.share({ files: [ready] });
+                        return;
+                    } catch (e) {
+                        if (e.name === 'AbortError') return;
+                    }
+                }
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(ready);
+                a.download = ready.name;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+            };
+
+            for (const id of ['camera', 'gallery'])
+                $(id).onchange = (e) => {
+                    process(e.target.files[0]);
+                    e.target.value = '';
+                };
+
+            $('bgFile').onchange = async (e) => {
+                const file = e.target.files[0];
+                e.target.value = '';
+                if (!file) return;
+                try {
+                    background = await loadImage(file);
+                    render();
+                    prepare();
+                    say('Fur background set.');
+                    await db('readwrite', (s) => s.put(file, 'bg'));
+                } catch {
+                    say('Could not use or save that background.');
+                }
+            };
+
+            for (const id of ['size', 'price', 'scale'])
+                $(id).oninput = () => {
+                    render();
+                    prepare();
+                };
+
+            render();
+            db('readonly', (s) => s.get('bg'))
+                .then(async (saved) => {
+                    if (saved) {
+                        background = await loadImage(saved);
+                        render();
+                        prepare();
+                        say('Ready. Take a picture.');
+                    }
+                })
+                .catch(() => {});
+        </script>
+    </body>
+</html>
