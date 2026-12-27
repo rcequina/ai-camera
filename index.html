@@ -126,48 +126,22 @@
                 });
             }
 
-            // ---------- default fur, used until you set your own ----------
+            // ---------- plain background, used until you set your own ----------
             function makeFur() {
                 const c = document.createElement('canvas');
-                c.width = 1536;
-                c.height = 2048;
+                c.width = c.height = 8;
                 const g = c.getContext('2d');
                 g.fillStyle = '#c9a88a';
-                g.fillRect(0, 0, c.width, c.height);
-                for (let i = 0; i < 260; i++) {
-                    const x = Math.random() * c.width,
-                        y = Math.random() * c.height,
-                        r = 60 + Math.random() * 180;
-                    const s = g.createRadialGradient(x, y, 0, x, y, r);
-                    s.addColorStop(0, Math.random() < 0.5 ? 'rgba(120,85,60,.18)' : 'rgba(255,235,215,.22)');
-                    s.addColorStop(1, 'rgba(0,0,0,0)');
-                    g.fillStyle = s;
-                    g.fillRect(x - r, y - r, r * 2, r * 2);
-                }
-                g.lineWidth = 1.6;
-                for (let i = 0; i < 60000; i++) {
-                    const x = Math.random() * c.width,
-                        y = Math.random() * c.height;
-                    const a = Math.sin(x / 170) + Math.cos(y / 210) + Math.random() * 0.8;
-                    g.strokeStyle = Math.random() < 0.5 ? 'rgba(255,238,220,.35)' : 'rgba(125,92,68,.25)';
-                    g.beginPath();
-                    g.moveTo(x, y);
-                    g.quadraticCurveTo(
-                        x + Math.cos(a) * 12,
-                        y + Math.sin(a) * 12 - 4,
-                        x + Math.cos(a) * 26,
-                        y + Math.sin(a) * 26
-                    );
-                    g.stroke();
-                }
+                g.fillRect(0, 0, 8, 8);
                 return c;
             }
 
             // ---------- image helpers ----------
-            async function loadImage(blob, max = 2048) {
+            async function loadImage(blob, max = 1600) {
                 const url = URL.createObjectURL(blob);
+                let img;
                 try {
-                    const img = new Image();
+                    img = new Image();
                     img.src = url;
                     await img.decode();
                     const k = Math.min(1, max / Math.max(img.width, img.height));
@@ -177,6 +151,7 @@
                     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
                     return c;
                 } finally {
+                    if (img) img.src = '';
                     URL.revokeObjectURL(url);
                 }
             }
@@ -262,7 +237,7 @@
                     engine ??=
                         await import('https://esm.sh/@imgly/background-removal@1.7.0?deps=onnxruntime-web@1.21.0');
                     const result = await engine.removeBackground(input, {
-                        model: 'isnet_fp16',
+                        model: 'isnet_quint8',
                         output: { format: 'image/png' },
                         progress: (key, done, total) =>
                             say(
@@ -326,11 +301,15 @@
                 e.target.value = '';
                 if (!file) return;
                 try {
-                    background = await loadImage(file);
+                    background = await loadImage(file, 2048);
                     render();
                     prepare();
                     say('Fur background set.');
-                    await db('readwrite', (s) => s.put(file, 'bg'));
+                    const small = await toBlob(background, 'image/jpeg', 0.9);
+                    await db('readwrite', (s) => {
+                        s.delete('bg');
+                        return s.put(small, 'bg2');
+                    });
                 } catch {
                     say('Could not use or save that background.');
                 }
@@ -343,10 +322,10 @@
                 };
 
             render();
-            db('readonly', (s) => s.get('bg'))
+            db('readonly', (s) => s.get('bg2'))
                 .then(async (saved) => {
                     if (saved) {
-                        background = await loadImage(saved);
+                        background = await loadImage(saved, 2048);
                         render();
                         prepare();
                         say('Ready. Take a picture.');
