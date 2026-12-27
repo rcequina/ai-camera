@@ -95,19 +95,26 @@
 
         <div id="status">Set your fur background, then take a picture.</div>
         <canvas id="out" width="1536" height="2048"></canvas>
+        <button id="keepRaw" type="button" disabled>Use photo without AI cutout</button>
         <button id="save" class="main" disabled>Save / Share to Facebook</button>
 
         <script type="module">
             const $ = (id) => document.getElementById(id);
             const canvas = $('out'),
-                ctx = canvas.getContext('2d');
+                ctx = canvas.getContext('2d', { alpha: false });
             const W = canvas.width,
                 H = canvas.height;
-            let background = makeFur(),
-                cutout = null,
-                engine = null,
-                busy = false,
-                ready = null;
+            const hasWebGPU = typeof navigator !== 'undefined' && 'gpu' in navigator;
+
+            let bgCanvas = makeFur();
+            let cutout = null;
+            let lastPhoto = null;
+            let engine = null;
+            let busy = false;
+            let ready = null;
+            let rafId = 0;
+            let prepTimer = 0;
+            let version = 0;
 
             const say = (text) => ($('status').textContent = text);
 
@@ -126,53 +133,75 @@
                 });
             }
 
-            // ---------- plain background, used until you set your own ----------
+            // ---------- plain background, pre-sized to W x H ----------
             function makeFur() {
                 const c = document.createElement('canvas');
-                c.width = c.height = 8;
-                const g = c.getContext('2d');
+                c.width = W;
+                c.height = H;
+                const g = c.getContext('2d', { alpha: false });
                 g.fillStyle = '#c9a88a';
-                g.fillRect(0, 0, 8, 8);
+                g.fillRect(0, 0, W, H);
+                return c;
+            }
+
+            // Pre-crop and cache the background at exact canvas dimensions (W x H)
+            function bakeBackground(src) {
+                const c = document.createElement('canvas');
+                c.width = W;
+                c.height = H;
+                const g = c.getContext('2d', { alpha: false });
+                g.imageSmoothingQuality = 'high';
+                const k = Math.max(W / src.width, H / src.height);
+                const sw = src.width * k,
+                    sh = src.height * k;
+                g.drawImage(src, (W - sw) / 2, (H - sh) / 2, sw, sh);
                 return c;
             }
 
             // ---------- image helpers ----------
-            async function loadImage(blob, max = 1600) {
+            async function loadImage(blob, max = 1280) {
                 const url = URL.createObjectURL(blob);
-                let img;
+                const img = new Image();
                 try {
-                    img = new Image();
                     img.src = url;
                     await img.decode();
                     const k = Math.min(1, max / Math.max(img.width, img.height));
                     const c = document.createElement('canvas');
                     c.width = Math.round(img.width * k);
                     c.height = Math.round(img.height * k);
-                    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+                    const g = c.getContext('2d');
+                    g.imageSmoothingQuality = 'high';
+                    g.drawImage(img, 0, 0, c.width, c.height);
                     return c;
                 } finally {
-                    if (img) img.src = '';
+                    img.src = '';
                     URL.revokeObjectURL(url);
                 }
             }
 
             const toBlob = (c, type, q) => new Promise((r) => c.toBlob(r, type, q));
 
-            // remove the empty area around the shorts
+            // Fast trim using 32-bit integer reads
             function trim(c) {
-                const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height);
-                let x1 = c.width,
-                    y1 = c.height,
+                const w = c.width,
+                    h = c.height;
+                const { buffer } = c.getContext('2d').getImageData(0, 0, w, h);
+                const u32 = new Uint32Array(buffer);
+                let x1 = w,
+                    y1 = h,
                     x2 = -1,
                     y2 = -1;
-                for (let y = 0; y < c.height; y++)
-                    for (let x = 0; x < c.width; x++)
-                        if (data[(y * c.width + x) * 4 + 3] > 40) {
+                for (let y = 0; y < h; y++) {
+                    const row = y * w;
+                    for (let x = 0; x < w; x++) {
+                        if (u32[row + x] >>> 24 > 40) {
                             if (x < x1) x1 = x;
                             if (x > x2) x2 = x;
                             if (y < y1) y1 = y;
                             if (y > y2) y2 = y;
                         }
+                    }
+                }
                 if (x2 < 0) return null;
                 const t = document.createElement('canvas');
                 t.width = x2 - x1 + 1;
@@ -184,14 +213,7 @@
             // ---------- drawing ----------
             function render() {
                 ctx.imageSmoothingQuality = 'high';
-                const k = Math.max(W / background.width, H / background.height);
-                ctx.drawImage(
-                    background,
-                    (W - background.width * k) / 2,
-                    (H - background.height * k) / 2,
-                    background.width * k,
-                    background.height * k
-                );
+                ctx.drawImage(bgCanvas, 0, 0);
 
                 if (cutout) {
                     const pct = $('scale').value / 100;
@@ -200,7 +222,7 @@
                         h = cutout.height * s;
                     ctx.save();
                     ctx.shadowColor = 'rgba(40,20,10,.45)';
-                    ctx.shadowBlur = 35;
+                    ctx.shadowBlur = 32;
                     ctx.shadowOffsetX = 8;
                     ctx.shadowOffsetY = 18;
                     ctx.drawImage(cutout, (W - w) / 2, 250 + (H - 300 - h) / 2, w, h);
@@ -223,51 +245,76 @@
                 lines.forEach((t, i) => ctx.fillText(t, 75, 106 + i * 96, boxW - 70));
             }
 
+            async function runSeg(input, preferGpu) {
+                return engine.removeBackground(input, {
+                    model: 'isnet_quint8',
+                    device: preferGpu ? 'gpu' : 'cpu',
+                    output: { format: 'image/png' },
+                    progress: (key, done, total) =>
+                        say(
+                            key.startsWith('fetch')
+                                ? `Downloading AI… ${Math.round((done / total) * 100)}%`
+                                : `Cutting out (${preferGpu ? 'GPU' : 'CPU'})…`
+                        )
+                });
+            }
+
             // ---------- actions ----------
-            async function process(file) {
-                if (!file || busy) return;
+            async function process(file, { skipAi = false } = {}) {
+                const sourceFile = file || lastPhoto;
+                if (!sourceFile || busy) return;
                 busy = true;
                 ready = null;
                 $('save').disabled = true;
                 try {
                     say('Loading photo…');
-                    const photo = await loadImage(file);
-                    const input = await toBlob(photo, 'image/jpeg', 0.95);
-                    say('Preparing AI (the first time downloads a large file, use good internet)…');
+                    const photo = await loadImage(sourceFile, skipAi ? 2048 : 1280);
+                    lastPhoto = sourceFile;
+
+                    if (skipAi) {
+                        cutout = photo;
+                        render();
+                        await prepare();
+                        $('keepRaw').disabled = false;
+                        say('Using full photo (AI skipped).');
+                        return;
+                    }
+
+                    const input = await toBlob(photo, 'image/jpeg', 0.9);
+                    say('Preparing AI (first time downloads model)…');
                     engine ??=
                         await import('https://esm.sh/@imgly/background-removal@1.7.0?deps=onnxruntime-web@1.21.0');
-                    const result = await engine.removeBackground(input, {
-                        model: 'isnet_quint8',
-                        output: { format: 'image/png' },
-                        progress: (key, done, total) =>
-                            say(
-                                key.startsWith('fetch')
-                                    ? `Downloading AI… ${Math.round((done / total) * 100)}%`
-                                    : 'Changing background…'
-                            )
-                    });
-                    const found = trim(await loadImage(result));
-                    if (!found) throw new Error('No item found. Use a plain surface with a different color.');
+
+                    let result;
+                    try {
+                        result = await runSeg(input, hasWebGPU);
+                    } catch {
+                        result = await runSeg(input, false);
+                    }
+
+                    const found = trim(await loadImage(result, 1280));
+                    if (!found)
+                        throw new Error('No item found. Try "Use photo without AI cutout" or a plainer surface.');
                     cutout = found;
                     render();
                     await prepare();
+                    $('keepRaw').disabled = false;
                     say('Done! Check the edges before posting.');
                 } catch (e) {
                     console.error(e);
+                    $('keepRaw').disabled = !lastPhoto;
                     say('Failed: ' + e.message);
                 } finally {
                     busy = false;
                 }
             }
 
-            // make the file ahead of time, so iPhone allows sharing right on tap
-            let version = 0;
             async function prepare() {
                 const mine = ++version;
                 ready = null;
                 $('save').disabled = true;
                 if (!cutout) return;
-                const blob = await toBlob(canvas, 'image/jpeg', 0.95);
+                const blob = await toBlob(canvas, 'image/jpeg', 0.92);
                 if (mine !== version) return;
                 ready = new File([blob], `jorts-${Date.now()}.jpg`, { type: 'image/jpeg' });
                 $('save').disabled = false;
@@ -290,6 +337,8 @@
                 setTimeout(() => URL.revokeObjectURL(a.href), 5000);
             };
 
+            $('keepRaw').onclick = () => process(null, { skipAi: true });
+
             for (const id of ['camera', 'gallery'])
                 $(id).onchange = (e) => {
                     process(e.target.files[0]);
@@ -301,11 +350,13 @@
                 e.target.value = '';
                 if (!file) return;
                 try {
-                    background = await loadImage(file, 2048);
+                    const img = await loadImage(file, 2048);
+                    bgCanvas = bakeBackground(img);
+                    clearTimeout(prepTimer);
                     render();
-                    prepare();
+                    if (cutout) await prepare();
                     say('Fur background set.');
-                    const small = await toBlob(background, 'image/jpeg', 0.9);
+                    const small = await toBlob(bgCanvas, 'image/jpeg', 0.88);
                     await db('readwrite', (s) => {
                         s.delete('bg');
                         return s.put(small, 'bg2');
@@ -315,19 +366,32 @@
                 }
             };
 
-            for (const id of ['size', 'price', 'scale'])
-                $(id).oninput = () => {
+            for (const id of ['size', 'price', 'scale']) {
+                $(id).addEventListener('input', () => {
+                    if (!rafId)
+                        rafId = requestAnimationFrame(() => {
+                            rafId = 0;
+                            render();
+                        });
+                    clearTimeout(prepTimer);
+                    ready = null;
+                    $('save').disabled = true;
+                    if (cutout) prepTimer = setTimeout(prepare, 250);
+                });
+                $(id).addEventListener('change', () => {
+                    clearTimeout(prepTimer);
                     render();
-                    prepare();
-                };
+                    if (cutout) prepare();
+                });
+            }
 
             render();
             db('readonly', (s) => s.get('bg2'))
                 .then(async (saved) => {
                     if (saved) {
-                        background = await loadImage(saved, 2048);
+                        bgCanvas = bakeBackground(await loadImage(saved, 2048));
                         render();
-                        prepare();
+                        if (cutout) prepare();
                         say('Ready. Take a picture.');
                     }
                 })
