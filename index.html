@@ -93,6 +93,7 @@
         </div>
         <label class="opt">Shorts size in photo<input id="scale" type="range" min="60" max="100" value="88" /></label>
 
+        <div id="errors" style="color: #f87171; font-size: 14px; word-break: break-word"></div>
         <div id="status">Set your fur background, then take a picture.</div>
         <canvas id="out" width="1536" height="2048"></canvas>
         <button id="keepRaw" type="button" disabled>Use photo without AI cutout</button>
@@ -117,6 +118,9 @@
             let version = 0;
 
             const say = (text) => ($('status').textContent = text);
+            const showError = (e) => ($('errors').textContent = 'ERROR: ' + (e?.message || e));
+            addEventListener('error', (e) => showError(e.message));
+            addEventListener('unhandledrejection', (e) => showError(e.reason));
 
             // ---------- storage for the fur background ----------
             function db(mode, run) {
@@ -264,6 +268,7 @@
                 const sourceFile = file || lastPhoto;
                 if (!sourceFile || busy) return;
                 busy = true;
+                $('errors').textContent = '';
                 ready = null;
                 $('save').disabled = true;
                 try {
@@ -285,12 +290,7 @@
                     engine ??=
                         await import('https://esm.sh/@imgly/background-removal@1.7.0?deps=onnxruntime-web@1.21.0');
 
-                    let result;
-                    try {
-                        result = await runSeg(input, hasWebGPU);
-                    } catch {
-                        result = await runSeg(input, false);
-                    }
+                    const result = await runSeg(input, false);
 
                     const found = trim(await loadImage(result, 1280));
                     if (!found)
@@ -303,7 +303,8 @@
                 } catch (e) {
                     console.error(e);
                     $('keepRaw').disabled = !lastPhoto;
-                    say('Failed: ' + e.message);
+                    say('Failed. See the red message.');
+                    showError(e);
                 } finally {
                     busy = false;
                 }
